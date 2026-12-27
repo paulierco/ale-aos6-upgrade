@@ -1,0 +1,19 @@
+# Example Ansible inventory for ALE OmniSwitch AOS 6 (OS6450 / OS6350)
+# Copy to inventory.yml (ignored by git) and replace with your switches.
+# Passwords should be stored in Ansible Vault or exported via AOS_PASSWORD.
+---
+all:
+  vars:
+    ansible_user: admin
+    ansible_password: "{{ lookup('env', 'AOS_PASSWORD') }}"
+  children:
+    aos6_leaves:
+      hosts:
+        sw-access-01:
+          ansible_host: 192.0.2.11
+        sw-access-02:
+          ansible_host: 192.0.2.12
+    aos6_distribution:
+      hosts:
+        sw-dist-01:
+          ansible_host: 192.0.2.10

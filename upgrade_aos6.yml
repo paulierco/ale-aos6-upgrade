@@ -1,0 +1,123 @@
+# Unified upgrade playbook for Alcatel-Lucent Enterprise OS6450 & OS6350 (AOS 6)
+# switches (e.g. 6.7.2.222.R08) following the official ALE 6.7.2.R08 Appendix A guide.
+#
+# Automatically detects OS6450 vs OS6350 from `show ni` / `show system` and selects
+# the matching firmware folder (firmware/os6450/... or firmware/os6350/...), images,
+# U-Boot/Miniboot files, FPGA kit, and minimum CPLD/U-Boot version requirements.
+#
+# Usage:
+#   # 1) READ-ONLY PRE-FLIGHT (default — makes NO changes):
+#   AOS_PASSWORD='...' ansible-playbook -i inventory.yml upgrade_aos6.yml --limit sw-access-01
+#
+#   # 2) EXECUTE UPGRADE (only after reviewing pre-flight):
+#   AOS_PASSWORD='...' ansible-playbook -i inventory.yml upgrade_aos6.yml --limit sw-access-01 -e "apply=true"
+#
+# Optional overrides:
+#   -e "rollback_timeout=15"      # 0-15 min (default 15; 0 = no rollback-timeout)
+#   -e "auto_cleanup_flash=true"  # delete old *.log/*.pmd/*.tar if /flash free < min
+#   -e "auto_fix_silent=false"    # run aos6_silent_ports.py --mode apply after upgrade
+#   -e "force_uboot=false"        # force U-Boot/Miniboot update even if current meets minimum
+#   -e "force_fpga=false"         # force CPLD/FPGA update (triggers 2nd reboot)
+#   -e "target_version=6.7.2.222.R08"
+#   -e "fw_base=./firmware"
+---
+- name: OmniSwitch OS6450 / OS6350 AOS 6 Upgrade
+  hosts: all
+  serial: 5
+  gather_facts: no
+  vars:
+    apply: false
+    rollback_timeout: 15
+    auto_cleanup_flash: true
+    auto_fix_silent: false
+    force_uboot: false
+    force_fpga: false
+    force_upgrade: false
+    target_version: "6.7.2.222.R08"
+    fw_base: "{{ playbook_dir }}/firmware"
+    fw_dir: ""
+    reports_dir: "{{ playbook_dir }}/reports"
+    script_path: "{{ playbook_dir }}/scripts/aos6_upgrade.py"
+    summary_script_path: "{{ playbook_dir }}/scripts/summarize_reports.py"
+    python_bin: "{{ ansible_playbook_python | default('python3') }}"
+    snmpv3_user: "{{ lookup('env', 'SNMPV3_RO_USER') | default('snmpv3ro', true) }}"
+    snmpv3_password: "{{ lookup('env', 'SNMPV3_RO_PASSWORD') | default('', true) }}"
+
+  tasks:
+    - name: 1. Run AOS 6 (OS6450/OS6350) {{ 'UPGRADE' if (apply | bool) else 'PRE-FLIGHT (READ-ONLY)' }} helper
+      vars:
+        run_mode: "{{ 'upgrade' if (apply | bool) else 'preflight' }}"
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              python_bin,
+              script_path,
+              '--host', ansible_host,
+              '--name', inventory_hostname,
+              '--user', ansible_user,
+              '--mode', run_mode,
+              '--fw-base', fw_base,
+              '--target-version', target_version,
+              '--reports-dir', reports_dir,
+              '--rollback-timeout', rollback_timeout | string,
+              '--snmp-user', snmpv3_user
+            ]
+            + (['--fw-dir', fw_dir] if (fw_dir | trim | length) > 0 else [])
+            + (['--auto-cleanup-flash'] if (auto_cleanup_flash | bool) else [])
+            + (['--auto-fix-silent'] if (auto_fix_silent | bool) else [])
+            + (['--force-uboot'] if (force_uboot | bool) else [])
+            + (['--force-fpga'] if (force_fpga | bool) else [])
+            + (['--force-upgrade'] if (force_upgrade | bool) else [])
+          }}
+      environment:
+        AOS_PASSWORD: "{{ ansible_password }}"
+        SNMPV3_RO_PASSWORD: "{{ snmpv3_password }}"
+      delegate_to: localhost
+      failed_when: false
+      changed_when: (apply | bool) and ((aos6_raw.rc | default(1) | int) == 0)
+      register: aos6_raw
+
+    - name: 2. Parse helper JSON output
+      ansible.builtin.set_fact:
+        aos6_res: >-
+          {{
+            (aos6_raw.stdout | from_json)
+            if ((aos6_raw.stdout | default('') | trim | length) > 0)
+            else {'ok': false, 'error': 'Empty output: ' ~ (aos6_raw.stderr | default('unknown'))}
+          }}
+
+    - name: 3. Display AOS 6 {{ 'upgrade result' if (apply | bool) else 'pre-flight report' }}
+      ansible.builtin.debug:
+        msg: "{{ aos6_res.report if (aos6_res.report is defined) else aos6_res }}"
+
+    - name: 4. Fail host if pre-flight or upgrade returned an error
+      ansible.builtin.fail:
+        msg: "{{ inventory_hostname }} failed: {{ aos6_res.error | default('unknown error') }}"
+      when: not (aos6_res.ok | default(false) | bool)
+
+    - name: 5. Generate compact batch summary for completed AOS 6 upgrades
+      ansible.builtin.command:
+        argv:
+          - "{{ python_bin }}"
+          - "{{ summary_script_path }}"
+          - --reports-dir
+          - "{{ reports_dir }}"
+          - --hosts
+          - "{{ ansible_play_batch | join(',') }}"
+          - --title
+          - "AOS 6 SERIAL BATCH SUMMARY ({{ ansible_play_batch | length }} hosts)"
+          - --no-details
+      delegate_to: localhost
+      register: batch_summary_out
+      changed_when: false
+      run_once: true
+      when: apply | bool
+      ignore_errors: yes
+
+    - name: 6. Display batch summary
+      ansible.builtin.debug:
+        msg: "{{ batch_summary_out.stdout_lines | default(['Batch summary unavailable']) }}"
+      run_once: true
+      when: apply | bool
+      ignore_errors: yes

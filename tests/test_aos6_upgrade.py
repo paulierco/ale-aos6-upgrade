@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Unit tests for ALE OmniSwitch AOS 6 upgrade automation."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_platform_detection_and_requirements():
+    mod = load_module("aos6_upgrade", SCRIPTS / "aos6_upgrade.py")
+    assert mod.detect_platform_family("OS6450-P10") == "OS6450"
+    assert mod.detect_platform_family("OS6350-P24") == "OS6350"
+    assert mod.detect_platform_family("OS6850E-P48X") == "UNKNOWN"
+    assert mod.get_requirements("OS6450-P10") == ("6.7.1.54.R02", 11)
+    assert mod.get_requirements("OS6350-P24") == ("6.7.1.69.R01", 12)
+
+
+def test_hw_rev03_os6450_p10_fpga_rev6_satisfied(tmp_path: Path):
+    mod = load_module("aos6_upgrade_fpga", SCRIPTS / "aos6_upgrade.py")
+    fw_dir = tmp_path / "os6450" / "6.7.2.222_R08"
+    fw_dir.mkdir(parents=True)
+    for fname in ("KFbase.img", "KFeni.img", "KFos.img", "KFsecu.img"):
+        (fw_dir / fname).write_bytes(b"img")
+
+    snap = {
+        "show_system": "Alcatel-Lucent OS6450-P10 6.7.2.222.R08 GA\nAvailable (bytes): 35000000",
+        "show_microcode": "KFbase.img 6.7.2.222.R08",
+        "show_running_directory": "Running configuration : WORKING\nCERTIFIED\nSYNCHRONIZED",
+        "show_ni": (
+            "Module in slot 1\n"
+            "  Model Name:                    OS6450-P10,\n"
+            "  Hardware Revision:             03,\n"
+            "  Operational Status:            UP,\n"
+            "  UBOOT-miniboot Version :       6.7.2.221.R08,\n"
+            "  FPGA - Physical 1:             6/0\n"
+        ),
+        "show_hardware_info": "Miniboot Version : 6.7.2.221.R08\nFPGA Revision Register : 6",
+        "freespace": "35000000 bytes free",
+        "show_interfaces_status": "1/1 Enable 1000 Full NA Auto Auto NA -",
+        "show_mac_address_table": "",
+        "show_8021x_users": "",
+        "show_aaa_users": "",
+        "show_lanpower": [],
+    }
+    pf = mod.evaluate_preflight(
+        host="192.0.2.11",
+        fw_dir=fw_dir,
+        fw_base=tmp_path,
+        target_version="6.7.2.222.R08",
+        min_free_bytes=20971520,
+        force_uboot=False,
+        force_fpga=False,
+        snap=snap,
+    )
+    assert pf["preflight_ok"] is True
+    assert pf["min_cpld_required"] == 6
+    assert pf["fpga_needs_update"] is False
+    assert pf["uboot_needs_update"] is False
+
+
+def test_wave_planner_leaf_first():
+    pw = load_module("plan_waves", SCRIPTS / "plan_waves.py")
+    nodes = ["sw-core", "sw-dist", "sw-leaf-a", "sw-leaf-b", "sw-standalone"]
+    parent_of = {
+        "sw-leaf-a": "sw-dist",
+        "sw-leaf-b": "sw-dist",
+        "sw-dist": "sw-core",
+    }
+    waves = pw.compute_waves(nodes, parent_of)
+    assert waves == [
+        ["sw-leaf-a", "sw-leaf-b", "sw-standalone"],
+        ["sw-dist"],
+        ["sw-core"],
+    ]
+
+
+def test_summarize_reports_parser(tmp_path: Path):
+    sr = load_module("summarize_reports", SCRIPTS / "summarize_reports.py")
+    rep = tmp_path / "sw-access-01.txt"
+    rep.write_text(
+        "BEFORE VS. AFTER REPORT: sw-access-01\n"
+        "Stack Members : Before = 2 | After = 2\n"
+        "Interfaces    : Before UP = 10, DOWN = 2 | After UP = 10, DOWN = 2\n"
+        "PoE Powered   : Before = 4 | After = 4\n"
+        "PoE Lost      : 0 (none)\n"
+        "PoE New       : 0 (none)\n",
+        encoding="utf-8",
+    )
+    parsed = sr.parse_report(rep)
+    assert parsed["vc_before"] == "2"
+    assert parsed["vc_after"] == "2"
+    assert parsed["poe_lost_count"] == 0
+    assert parsed["ports_down"] == []

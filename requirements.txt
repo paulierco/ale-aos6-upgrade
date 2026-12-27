@@ -1,0 +1,5 @@
+# Paramiko 4.x removed ssh-dss (DSA) host-key support, which older AOS 6.7.2.49.R01
+# switches still require. Pin to 3.x for full compatibility across legacy AOS 6 builds.
+paramiko>=3.4,<4
+PyYAML>=6.0
+pytest>=8.0
