@@ -523,6 +523,18 @@ def transfer_files(
             log_progress(log_path, label_host, pct, f"FTP [{idx}/{len(uploads)}] done {local_path.name}")
 
 
+def _ping_once(host: str, timeout: int = 2) -> bool:
+    """Return True if host answers a single ICMP echo request."""
+    cmd = ["ping", "-c", "1", "-W", str(timeout), host]
+    if sys.platform == "darwin":
+        cmd = ["ping", "-c", "1", "-W", str(timeout * 1000), host]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout + 2)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def wait_for_port_down(
     host: str,
     port: int,
@@ -532,14 +544,35 @@ def wait_for_port_down(
     pct: int = 56,
     label: str = "Reboot",
 ) -> bool:
-    """Wait until the switch actually drops port 22 (confirms reboot started)."""
+    """Wait until the switch actually goes offline (confirms reboot started).
+
+    Prefers ICMP ping over rapid TCP port-22 connects so AOS 6 OpenSSH 5.0
+    MaxStartups slots are never exhausted while a multi-unit stack syncs before reboot.
+    Falls back to gentle 15s TCP probing if ICMP is blocked.
+    """
     label_host = display_name or host
     start = time.time()
     deadline = start + timeout
+    use_icmp = _ping_once(host, timeout=2)
+    if use_icmp:
+        miss_streak = 0
+        while time.time() < deadline:
+            if _ping_once(host, timeout=2):
+                miss_streak = 0
+                time.sleep(5)
+            else:
+                miss_streak += 1
+                if miss_streak >= 2:
+                    log_progress(log_path, label_host, pct, f"{label}: switch went offline (ICMP down after {int(time.time() - start)}s)")
+                    return True
+                time.sleep(3)
+        log_progress(log_path, label_host, pct, f"{label}: ICMP stayed UP for {timeout}s — continuing to check running version")
+        return False
+
     while time.time() < deadline:
         try:
             with socket.create_connection((host, port), timeout=3):
-                time.sleep(3)
+                time.sleep(15)
         except OSError:
             log_progress(log_path, label_host, pct, f"{label}: switch went offline (port {port} down after {int(time.time() - start)}s)")
             return True
@@ -571,10 +604,10 @@ def wait_for_port(
                 return True
         except OSError:
             elapsed = time.time() - start
-            if elapsed - last_beat >= 15:
+            if elapsed - last_beat >= 20:
                 last_beat = elapsed
                 log_progress(log_path, label_host, pct, f"{label}: waiting for port {port}... {int(elapsed)}s/{timeout}s")
-            time.sleep(5)
+            time.sleep(10)
     log_progress(log_path, label_host, pct, f"{label}: TIMEOUT waiting for port {port} after {timeout}s")
     return False
 
@@ -1044,9 +1077,10 @@ def main() -> int:
                 raise RuntimeError(f"Post-reboot microcode check failed for {img}:\n{post_micro}")
         log_progress(progress_log, display_name, 75, f"Reboot 1 complete; verified running {args.target_version} via show system + show microcode", eta_total_min=eta_total)
 
+        certify_timeout = 600 if pf["slot_count"] >= 3 else 480
         out_cert = ""
         for _cert_try in range(1, 3):
-            out_cert = run_cmd(chan, certify_cmd, timeout=240, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=75)
+            out_cert = run_cmd(chan, certify_cmd, timeout=certify_timeout, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=75)
             if re.search(r"(?i)CVM response to CSM CERTIFY|Long term command in progress", out_cert) and _cert_try == 1:
                 log_progress(progress_log, display_name, 75, "Certify/CVM busy — waiting 20s and retrying once")
                 time.sleep(20)

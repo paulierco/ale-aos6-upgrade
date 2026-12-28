@@ -104,7 +104,7 @@
             if (aos6_res.report is defined)
             else (
               [
-                (aos6_res.host | default(inventory_hostname)) ~ ' (' ~ (aos6_res.ip | default(ansible_host)) ~ ') — PRE-FLIGHT ' ~ ('PASS' if (aos6_res.ok | default(false) | bool) else 'FAIL'),
+                (aos6_res.host | default(inventory_hostname)) ~ ' (' ~ (aos6_res.ip | default(ansible_host)) ~ ') — ' ~ ('UPGRADE ' if (apply | bool) else 'PRE-FLIGHT ') ~ ('PASS' if (aos6_res.ok | default(false) | bool) else 'FAIL'),
                 '├── Hardware',
                 '│   ├── Model       : ' ~ (pf.model | default('?')) ~ ' (' ~ (pf.slot_count | default('?')) ~ ' slot(s))',
                 '│   └── Slots       : ' ~ (slot_summary | trim),

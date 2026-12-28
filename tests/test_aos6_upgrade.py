@@ -147,3 +147,46 @@ def test_parse_nac_entries_deduplicates_zero_padded_ports():
     entries = mod.parse_nac_entries(show_1x, show_aaa)
     assert len(entries) == 1
     assert entries[0] == "2/9 | 7c:cb:e2:e0:eb:e2 | host/WORKSTATION01 | 230"
+
+
+def test_summarize_reports_parses_tree_format_aos6(tmp_path: Path):
+    sr = load_module("summarize_reports_tree", SCRIPTS / "summarize_reports.py")
+    rep = tmp_path / "sw-edge-02.txt"
+    rep.write_text(
+        "sw-edge-02 — BEFORE VS. AFTER REPORT\n"
+        "├── Hardware & Software\n"
+        "│   ├── Model         : OS6350-P24\n"
+        "│   └── Stack Members : Before = 2 (1,2) -> After = 2 (1,2)\n"
+        "├── Interfaces & Speeds\n"
+        "│   └── UP / DOWN     : Before 12 UP / 38 DOWN -> After 11 UP / 39 DOWN\n"
+        "├── PoE\n"
+        "│   ├── Powered       : Before = 4 -> After = 3\n"
+        "│   ├── PoE Lost      : 1 (2/5)\n"
+        "│   └── PoE New       : 0 (none)\n"
+        "├── MAC & NAC\n"
+        "│   ├── MAC Addresses : Before = 78 -> After = 81 (Missing: 2, New/Changed: 5)\n"
+        "│   └── UNP/NAC Users : Before = 6 -> After = 5 (Missing: 1, New/Changed: 0)\n"
+        "├── Post-Checks\n"
+        "│   └── SNMPv3 Check  : OK\n"
+        "└── Diffs\n"
+        "DIFF - PORTS DOWN AFTER UPGRADE (1):\n"
+        "  - 2/5\n",
+        encoding="utf-8",
+    )
+    parsed = sr.parse_report(rep)
+    assert parsed["vc_before"] == "2"
+    assert parsed["vc_after"] == "2"
+    assert parsed["if_before_up"] == "12"
+    assert parsed["if_after_up"] == "11"
+    assert parsed["if_before_down"] == "38"
+    assert parsed["if_after_down"] == "39"
+    assert parsed["poe_before"] == "4"
+    assert parsed["poe_after"] == "3"
+    assert parsed["poe_lost_ports"] == ["2/5"]
+    assert parsed["mac_missing"] == "2"
+    assert parsed["mac_added"] == "5"
+    assert parsed["unp_before"] == "6"
+    assert parsed["unp_after"] == "5"
+    assert parsed["unp_missing"] == "1"
+    assert parsed["ports_down"] == ["2/5"]
+    assert parsed["snmp"] == "OK"
