@@ -117,15 +117,15 @@ def test_parse_mac_entries_keeps_interface_for_uplink_filter():
     sample = (
         "   Vlan      Mac Address          Type       Protocol    Operation    Interface \n"
         "  ------+-------------------+--------------+-----------+------------+-----------\n"
-        "    38    84:a9:3e:76:f6:eb        learned         800      bridging      1/2  \n"
-        "   770    44:56:65:00:42:58        learned         ---      bridging      0/1  \n"
+        "    10    02:00:00:00:00:01        learned         800      bridging      1/2  \n"
+        "   100    02:00:00:00:00:02        learned         ---      bridging      0/1  \n"
         "Total number of Valid MAC addresses above = 2\n"
     )
     cnt, rows = mod.parse_mac_entries(sample)
     assert cnt == 2
     assert rows == [
-        "VLAN | 38 | 84:a9:3e:76:f6:eb | learned | bridging | 1/2",
-        "VLAN | 770 | 44:56:65:00:42:58 | learned | bridging | 0/1",
+        "VLAN | 10 | 02:00:00:00:00:01 | learned | bridging | 1/2",
+        "VLAN | 100 | 02:00:00:00:00:02 | learned | bridging | 0/1",
     ]
     assert [r for r in rows if "| 0/" not in r] == [rows[0]]
     assert [r for r in rows if "| 0/" in r] == [rows[1]]
@@ -142,11 +142,11 @@ def test_ale_version_tuple_release_train_ordering():
 
 def test_parse_nac_entries_deduplicates_zero_padded_ports():
     mod = load_module("aos6_upgrade_nac", SCRIPTS / "aos6_upgrade.py")
-    show_1x = " 02/09   7c:cb:e2:e0:eb:e2   Authenticated   Basic-UNP-Auth\n"
-    show_aaa = " 2/9     7c:cb:e2:e0:eb:e2   host/WORKSTATION01   230\n"
+    show_1x = " 02/09   02:00:00:00:00:03   Authenticated   Example-UNP-Profile\n"
+    show_aaa = " 2/9     02:00:00:00:00:03   host/WORKSTATION01   100\n"
     entries = mod.parse_nac_entries(show_1x, show_aaa)
     assert len(entries) == 1
-    assert entries[0] == "2/9 | 7c:cb:e2:e0:eb:e2 | host/WORKSTATION01 | 230"
+    assert entries[0] == "2/9 | 02:00:00:00:00:03 | host/WORKSTATION01 | 100"
 
 
 def test_summarize_reports_parses_tree_format_aos6(tmp_path: Path):
