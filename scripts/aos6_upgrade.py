@@ -117,27 +117,69 @@ def detect_platform_family(model: str) -> str:
 PROMPT_RE = re.compile(r"(?:->|[A-Za-z0-9._:/@-]+[>#])\s*$")
 
 
-# Calibrated real-world total upgrade durations (minutes) from 2026-12-27 logs
+# Empirical baseline durations (minutes) — refined by estimate_total_seconds()
 PLATFORM_ETA_MIN: dict[str, int] = {
     "OS6350": 17,
     "OS6450": 15,
 }
 
+_RUN_START_TS: float = 0.0
+_RUN_EST_SEC: int = 0
+_RUN_LAST_PCT: int = 0
 
-def log_progress(log_path: Path | None, host: str, pct: int, msg: str, eta_total_min: int | None = None) -> None:
+
+def estimate_total_seconds(
+    family: str,
+    slot_count: int = 1,
+    uboot_needs_update: bool = False,
+    fpga_needs_update: bool = False,
+) -> int:
+    """Estimate total AOS 6 upgrade duration in seconds from empirical multi-stack medians."""
+    fam = (family or "OS6450").upper()
+    slots = max(1, int(slot_count or 1))
+    if fam == "OS6350":
+        total = 830 + min(slots - 1, 1) * 190 + max(slots - 2, 0) * 110
+    else:
+        total = 675 + min(slots - 1, 1) * 195 + max(slots - 2, 0) * 100
+    if uboot_needs_update:
+        total += 130
+    if fpga_needs_update:
+        total += 450
+    return total
+
+
+def log_progress(
+    log_path: Path | None,
+    host: str,
+    pct: int,
+    msg: str,
+    eta_total_min: int | None = None,
+    force_pct: bool = False,
+) -> None:
+    global _RUN_LAST_PCT
     if not log_path:
         return
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if pct > 0 and not force_pct:
+            pct = max(_RUN_LAST_PCT, min(100, pct))
+            _RUN_LAST_PCT = pct
+        filled = max(0, min(20, pct // 5))
+        bar = ("#" * filled) + ("-" * (20 - filled))
+        el = max(0, int(time.time() - _RUN_START_TS)) if _RUN_START_TS > 0 else 0
+        el_str = f" | Elapsed {el // 60:02d}m{el % 60:02d}s" if _RUN_START_TS > 0 else ""
+        est_sec = _RUN_EST_SEC if _RUN_EST_SEC > 0 else (int(eta_total_min * 60) if eta_total_min else 0)
         eta_str = ""
-        if eta_total_min and 0 <= pct < 100:
-            rem = max(0, round(eta_total_min * (100 - pct) / 100))
-            eta_str = f" | ETA ~{rem}m"
-        elif pct >= 100:
-            eta_str = " | ETA 0m"
+        if pct >= 100:
+            eta_str = " | ETA 00m00s"
+        elif est_sec > 0 and pct > 0:
+            rem_pct = int(est_sec * (100 - pct) / 100)
+            rem_el = max(0, est_sec - el)
+            rem = (rem_pct + rem_el) // 2 if el > 0 else rem_pct
+            eta_str = f" | ETA ~{rem // 60:02d}m{rem % 60:02d}s"
         with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(f"{ts} [{pct:3d}%]{eta_str} {host} | {msg}\n")
+            fh.write(f"{ts} [{bar}] {pct:3d}%{el_str}{eta_str} | {host} | {msg}\n")
     except OSError:
         pass
 
@@ -493,6 +535,8 @@ def transfer_files(
     pct: int = 25,
 ) -> None:
     label_host = display_name or host
+    total_all_bytes = sum(max(1, lp.stat().st_size) for lp, _ in uploads)
+    sent_prev_bytes = 0
     with ftplib.FTP(host, timeout=60) as ftp:
         ftp.login(user, password)
         for idx, (local_path, remote_path) in enumerate(uploads, 1):
@@ -510,17 +554,22 @@ def transfer_files(
                 bucket = ratio // 25
                 if bucket > last_bucket[0] or sent[0] >= total_sz:
                     last_bucket[0] = bucket
+                    overall_frac = min(1.0, (sent_prev_bytes + sent[0]) / max(total_all_bytes, 1))
+                    cur_pct = 12 + int(round(overall_frac * 26))
                     log_progress(
                         log_path,
                         label_host,
-                        pct,
+                        cur_pct,
                         f"FTP [{idx}/{len(uploads)}] {name}: {sent[0] / 1048576:.2f}/{total_sz / 1048576:.2f} MB ({ratio}%)",
                     )
 
-            log_progress(log_path, label_host, pct, f"FTP [{idx}/{len(uploads)}] start {local_path.name} -> {remote_path}")
+            cur_start_pct = 12 + int(round((sent_prev_bytes / max(total_all_bytes, 1)) * 26))
+            log_progress(log_path, label_host, cur_start_pct, f"FTP [{idx}/{len(uploads)}] start {local_path.name} -> {remote_path}")
             with local_path.open("rb") as fh:
                 ftp.storbinary(f"STOR {remote_name}", fh, blocksize=32768, callback=_ftp_cb)
-            log_progress(log_path, label_host, pct, f"FTP [{idx}/{len(uploads)}] done {local_path.name}")
+            sent_prev_bytes += total_sz
+            cur_end_pct = 12 + int(round((sent_prev_bytes / max(total_all_bytes, 1)) * 26))
+            log_progress(log_path, label_host, cur_end_pct, f"FTP [{idx}/{len(uploads)}] done {local_path.name}")
 
 
 def _ping_once(host: str, timeout: int = 2) -> bool:
@@ -800,8 +849,12 @@ def main() -> int:
     result: dict[str, Any] = {"ok": False, "host": display_name, "ip": args.host, "mode": args.mode}
     client: paramiko.SSHClient | None = None
     try:
+        global _RUN_START_TS, _RUN_EST_SEC, _RUN_LAST_PCT
+        _RUN_START_TS = time.time()
+        _RUN_EST_SEC = 0
+        _RUN_LAST_PCT = 0
         check_paramiko_version()
-        log_progress(progress_log, display_name, 0, f"Connecting SSH {args.host} ({args.mode})")
+        log_progress(progress_log, display_name, 0, f"Connecting SSH {args.host} ({args.mode})", force_pct=True)
         client = connect_ssh(args.host, args.user, password)
         chan = open_shell(client)
         log_progress(progress_log, display_name, 5, "Collecting pre-upgrade snapshot")
@@ -859,8 +912,20 @@ def main() -> int:
             print(json.dumps(result))
             return 1
 
-        eta_total = PLATFORM_ETA_MIN.get(pf["family"], 16)
-        log_progress(progress_log, display_name, 2, f"Pre-flight passed ({pf['model']}, {pf['current_aos']}, stack={pf['slot_count']}, PoE={pf['poe_powered_count']}, NAC={pf['nac_users_count']})", eta_total_min=eta_total)
+        _RUN_EST_SEC = estimate_total_seconds(
+            pf["family"],
+            pf["slot_count"],
+            pf["uboot_needs_update"],
+            pf["fpga_needs_update"],
+        )
+        eta_total = max(1, round(_RUN_EST_SEC / 60))
+        log_progress(
+            progress_log,
+            display_name,
+            5,
+            f"Pre-flight passed ({pf['model']}, {pf['current_aos']}, stack={pf['slot_count']}, PoE={pf['poe_powered_count']}, NAC={pf['nac_users_count']}, est ~{eta_total}m)",
+            eta_total_min=eta_total,
+        )
 
         if args.mode == "preflight":
             result["ok"] = True

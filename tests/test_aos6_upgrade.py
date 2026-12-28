@@ -190,3 +190,28 @@ def test_summarize_reports_parses_tree_format_aos6(tmp_path: Path):
     assert parsed["unp_missing"] == "1"
     assert parsed["ports_down"] == ["2/5"]
     assert parsed["snmp"] == "OK"
+
+
+def test_empirical_duration_estimator_and_progress_parser(tmp_path: Path):
+    mod = load_module("aos6_upgrade_eta", SCRIPTS / "aos6_upgrade.py")
+    sr = load_module("summarize_reports_prog", SCRIPTS / "summarize_reports.py")
+
+    # Duration scales realistically with model, stack size, U-Boot, and FPGA
+    d6450_1 = mod.estimate_total_seconds("OS6450", 1, False, False)
+    d6450_3 = mod.estimate_total_seconds("OS6450", 3, False, False)
+    d6450_fpga = mod.estimate_total_seconds("OS6450", 1, False, True)
+    d6350_2_ub = mod.estimate_total_seconds("OS6350", 2, True, False)
+    assert 600 <= d6450_1 <= 750
+    assert d6450_3 > d6450_1 + 200
+    assert d6450_fpga > d6450_1 + 400
+    assert d6350_2_ub > d6450_1 + 350
+
+    # Progress log parser supports both bar format and legacy [pct%] format
+    plog = tmp_path / "sw-edge-01_aos6_upgrade_progress.log"
+    plog.write_text(
+        "2026-12-28 18:30:12 [##########----------]  52% | Elapsed 08m10s | ETA ~07m20s | sw-edge-01 | Rebooting\n",
+        encoding="utf-8",
+    )
+    prog = sr.parse_progress(plog)
+    assert prog["pct"] == 52
+    assert prog["msg"] == "Rebooting"
