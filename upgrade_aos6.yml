@@ -88,8 +88,46 @@
           }}
 
     - name: 3. Display AOS 6 {{ 'upgrade result' if (apply | bool) else 'pre-flight report' }}
+      vars:
+        pf: "{{ aos6_res.preflight | default({}) }}"
+        speeds: "{{ pf.interface_speeds | default({}) }}"
+        slot_summary: >-
+          {% set out = [] %}
+          {% for s in pf.slots | default([]) %}
+          {% set _ = out.append(s.slot ~ ': ' ~ s.status ~ ' (hw' ~ s.hw_rev ~ ')') %}
+          {% endfor %}
+          {{ out | join(', ') }}
       ansible.builtin.debug:
-        msg: "{{ aos6_res.report if (aos6_res.report is defined) else aos6_res }}"
+        msg: >-
+          {{
+            aos6_res.report
+            if (aos6_res.report is defined)
+            else (
+              [
+                (aos6_res.host | default(inventory_hostname)) ~ ' (' ~ (aos6_res.ip | default(ansible_host)) ~ ') — PRE-FLIGHT ' ~ ('PASS' if (aos6_res.ok | default(false) | bool) else 'FAIL'),
+                '├── Hardware',
+                '│   ├── Model       : ' ~ (pf.model | default('?')) ~ ' (' ~ (pf.slot_count | default('?')) ~ ' slot(s))',
+                '│   └── Slots       : ' ~ (slot_summary | trim),
+                '├── Software',
+                '│   ├── AOS         : ' ~ (pf.current_aos | default('?')) ~ ' -> ' ~ (pf.target_aos | default('?')) ~ ' (on_target=' ~ (pf.already_on_target | default(false)) ~ ')',
+                '│   ├── U-Boot/Mini : ' ~ ((pf.current_uboot_miniboot | default([])) | join(', ')) ~ ' (min ' ~ (pf.min_uboot_required | default('?')) ~ ', update=' ~ (pf.uboot_needs_update | default(false)) ~ ')',
+                '│   └── FPGA / CPLD : ' ~ ((pf.current_fpga | default([])) | join(', ')) ~ ' (min ' ~ (pf.min_cpld_required | default('?')) ~ ', update=' ~ (pf.fpga_needs_update | default(false)) ~ ')',
+                '├── State & Storage',
+                '│   ├── Config      : ' ~ ('WORKING' if (pf.is_working | default(false)) else 'CERTIFIED') ~ ' (certified=' ~ (pf.certified | default(false)) ~ ', synchronized=' ~ (pf.synchronized | default(false)) ~ ')',
+                '│   ├── Flash Free  : ' ~ (((pf.free_flash_bytes | default(0) | int) / 1048576) | round(1)) ~ ' MB',
+                '│   └── FTP Login   : ' ~ ('OK' if (pf.ftp_login_ok | default(false)) else 'FAILED'),
+                '├── Live Counters',
+                '│   ├── Interfaces  : ' ~ (pf.interfaces_up_count | default(0)) ~ ' UP / ' ~ (pf.interfaces_down_count | default(0)) ~ ' DOWN (10M=' ~ (speeds.get('10', 0)) ~ ', 100M=' ~ (speeds.get('100', 0)) ~ ', 1G=' ~ (speeds.get('1000', 0)) ~ ', 10G=' ~ (speeds.get('10000', 0)) ~ ')',
+                '│   ├── MAC Table   : ' ~ (pf.mac_count | default(0)),
+                '│   ├── PoE Powered : ' ~ (pf.poe_powered_count | default(0)),
+                '│   └── NAC Users   : ' ~ (pf.nac_users_count | default(0)),
+                '├── Errors          : ' ~ (((pf.errors | default([])) | join('; ')) if ((pf.errors | default([])) | length > 0) else (aos6_res.error | default('none'))),
+                '└── Baseline        : ' ~ (aos6_res.baseline_path | default('n/a'))
+              ]
+              if (pf | length > 0)
+              else aos6_res
+            )
+          }}
 
     - name: 4. Fail host if pre-flight or upgrade returned an error
       ansible.builtin.fail:
@@ -121,3 +159,21 @@
       run_once: true
       when: apply | bool
       ignore_errors: yes
+
+    - name: 7. Display final AOS 6 pre-flight result
+      vars:
+        pf: "{{ aos6_res.preflight | default({}) }}"
+      ansible.builtin.debug:
+        msg: >-
+          {{
+            inventory_hostname
+            ~ ' (' ~ (aos6_res.ip | default(ansible_host | default(inventory_hostname))) ~ ')'
+            ~ ' — ' ~ ('UPGRADE ' if (apply | bool) else 'PRE-FLIGHT ') ~ ('PASS' if (aos6_res.ok | default(false) | bool) else 'FAIL')
+            ~ (
+              ' | ' ~ (pf.model | default('?'))
+              ~ ' | ' ~ (pf.current_aos | default('?')) ~ ' -> ' ~ (pf.target_aos | default(target_version))
+              if (pf | length > 0)
+              else (' | ' ~ (aos6_res.error | default('unknown error')))
+            )
+          }}
+      when: not (apply | bool)

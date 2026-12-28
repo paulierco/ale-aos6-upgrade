@@ -1076,9 +1076,18 @@ def main() -> int:
                     client.close()
                 except Exception:
                     pass
-                time.sleep(10)
-                client = connect_ssh(args.host, args.user, password)
-                chan = open_shell(client)
+                reconnected = False
+                for _rc_try in range(1, 4):
+                    time.sleep(20)
+                    try:
+                        client = connect_ssh(args.host, args.user, password)
+                        chan = open_shell(client)
+                        reconnected = True
+                        break
+                    except Exception as exc:
+                        log_progress(progress_log, display_name, 78, f"post-certify SSH reconnect {_rc_try}/3 failed ({exc}); retrying")
+                if not reconnected:
+                    raise RuntimeError("Unable to reconnect SSH after post-certify show running-directory timeout")
             else:
                 time.sleep(10)
         if "CERTIFIED" not in post_dir:
@@ -1182,24 +1191,32 @@ def main() -> int:
         pre_slot_ids = [str(s["slot"]) for s in pf["slots"]]
         post_slot_ids = [str(s["slot"]) for s in post_slots]
 
+        post_aos = parse_aos_version(post_snap['show_system'], post_snap['show_microcode'])
+        post_uboot_list = [s['uboot_miniboot'] for s in post_slots] or [post_hw.get('miniboot')]
+        post_fpga_list = [s['fpga'] for s in post_slots] or [post_hw.get('fpga')]
         report_lines = [
-            "========================================================================",
-            f"BEFORE VS. AFTER REPORT: {display_name}",
-            "========================================================================",
-            f"Model / AOS   : {pf['model']} | {pf['current_aos']} -> {parse_aos_version(post_snap['show_system'], post_snap['show_microcode'])}",
-            f"U-Boot        : {pf['current_uboot_miniboot']} -> {[s['uboot_miniboot'] for s in post_slots] or [post_hw.get('miniboot')]} (updated={pf['uboot_needs_update']})",
-            f"FPGA / CPLD   : {pf['current_fpga']} -> {[s['fpga'] for s in post_slots] or [post_hw.get('fpga')]} (updated={pf['fpga_needs_update']})",
-            f"Stack Members : Before = {len(pre_slot_ids)} ({','.join(pre_slot_ids)}) | After = {len(post_slot_ids)} ({','.join(post_slot_ids)})",
-            f"MAC Addresses : Before = {pre_mac_cnt} | After = {post_mac_cnt} (Missing: {len(mac_missing)}, New/Changed: {len(mac_added)})",
-            f"Interfaces    : Before UP = {len(pre_up)}, DOWN = {pre_down} | After UP = {len(post_up)}, DOWN = {post_down}",
-            f"Before Speeds : 10M={pre_speeds['10']}, 100M={pre_speeds['100']}, 1G={pre_speeds['1000']}, 10G={pre_speeds['10000']}",
-            f"After Speeds  : 10M={post_speeds['10']}, 100M={post_speeds['100']}, 1G={post_speeds['1000']}, 10G={post_speeds['10000']}",
-            f"PoE Powered   : Before = {len(pre_poe)} | After = {len(post_poe)}",
-            f"PoE Lost      : {len(poe_lost)} ({', '.join(poe_lost) if poe_lost else 'none'})",
-            f"PoE New       : {len(poe_new)} ({', '.join(poe_new) if poe_new else 'none'})",
-            f"SNMPv3 Check  : {snmp_str}",
-            f"Silent-Ports  : {silent_summary}",
-            f"UNP/NAC Users : Before = {len(pre_nac)} | After = {len(post_nac)} (Missing: {len(nac_missing)}, New/Changed: {len(nac_added)})",
+            f"{display_name} — BEFORE VS. AFTER REPORT",
+            "├── Hardware & Software",
+            f"│   ├── Model         : {pf['model']}",
+            f"│   ├── AOS           : {pf['current_aos']} -> {post_aos}",
+            f"│   ├── U-Boot        : {pf['current_uboot_miniboot']} -> {post_uboot_list} (updated={pf['uboot_needs_update']})",
+            f"│   ├── FPGA / CPLD   : {pf['current_fpga']} -> {post_fpga_list} (updated={pf['fpga_needs_update']})",
+            f"│   └── Stack Members : Before = {len(pre_slot_ids)} ({','.join(pre_slot_ids)}) -> After = {len(post_slot_ids)} ({','.join(post_slot_ids)})",
+            "├── Interfaces & Speeds",
+            f"│   ├── UP / DOWN     : Before {len(pre_up)} UP / {pre_down} DOWN -> After {len(post_up)} UP / {post_down} DOWN",
+            f"│   ├── Before Speeds : 10M={pre_speeds['10']}, 100M={pre_speeds['100']}, 1G={pre_speeds['1000']}, 10G={pre_speeds['10000']}",
+            f"│   └── After Speeds  : 10M={post_speeds['10']}, 100M={post_speeds['100']}, 1G={post_speeds['1000']}, 10G={post_speeds['10000']}",
+            "├── PoE",
+            f"│   ├── Powered       : Before = {len(pre_poe)} -> After = {len(post_poe)}",
+            f"│   ├── PoE Lost      : {len(poe_lost)} ({', '.join(poe_lost) if poe_lost else 'none'})",
+            f"│   └── PoE New       : {len(poe_new)} ({', '.join(poe_new) if poe_new else 'none'})",
+            "├── MAC & NAC",
+            f"│   ├── MAC Addresses : Before = {pre_mac_cnt} -> After = {post_mac_cnt} (Missing: {len(mac_missing)}, New/Changed: {len(mac_added)})",
+            f"│   └── UNP/NAC Users : Before = {len(pre_nac)} -> After = {len(post_nac)} (Missing: {len(nac_missing)}, New/Changed: {len(nac_added)})",
+            "├── Post-Checks",
+            f"│   ├── SNMPv3 Check  : {snmp_str}",
+            f"│   └── Silent-Ports  : {silent_summary}",
+            "└── Diffs",
             "------------------------------------------------------------------------",
             f"DIFF - PORTS DOWN AFTER UPGRADE ({len(ports_went_down)}):",
         ]
@@ -1221,6 +1238,26 @@ def main() -> int:
         report_lines += [f"  - {r}" for r in nac_missing] or ["  (none)"]
         report_lines.append(f"DIFF - UNP/NAC NEW OR CHANGED AFTER UPGRADE ({len(nac_added)}):")
         report_lines += [f"  + {r}" for r in nac_added] or ["  (none)"]
+        report_lines += [
+            "------------------------------------------------------------------------",
+            f"BEFORE MAC TABLE ({pre_mac_cnt}):",
+        ]
+        report_lines += [f"  {r}" for r in pre_mac_rows] or ["  (none)"]
+        report_lines += [
+            "------------------------------------------------------------------------",
+            f"AFTER MAC TABLE ({post_mac_cnt}):",
+        ]
+        report_lines += [f"  {r}" for r in post_mac_rows] or ["  (none)"]
+        report_lines += [
+            "------------------------------------------------------------------------",
+            f"BEFORE UNP/NAC CLIENTS ({len(pre_nac)}):",
+        ]
+        report_lines += [f"  {r}" for r in pre_nac] or ["  (none)"]
+        report_lines += [
+            "------------------------------------------------------------------------",
+            f"AFTER UNP/NAC CLIENTS ({len(post_nac)}):",
+        ]
+        report_lines += [f"  {r}" for r in post_nac] or ["  (none)"]
         report_lines.append("========================================================================")
 
         report_path = reports_dir / f"{display_name}.txt"
