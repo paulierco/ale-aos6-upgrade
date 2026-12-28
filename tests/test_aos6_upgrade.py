@@ -94,14 +94,56 @@ def test_summarize_reports_parser(tmp_path: Path):
     rep.write_text(
         "BEFORE VS. AFTER REPORT: sw-access-01\n"
         "Stack Members : Before = 2 | After = 2\n"
-        "Interfaces    : Before UP = 10, DOWN = 2 | After UP = 10, DOWN = 2\n"
+        "Interfaces    : Before UP = 10, DOWN = 2 | After UP = 8, DOWN = 4\n"
         "PoE Powered   : Before = 4 | After = 4\n"
         "PoE Lost      : 0 (none)\n"
-        "PoE New       : 0 (none)\n",
+        "PoE New       : 0 (none)\n"
+        "DIFF - PORTS DOWN AFTER UPGRADE (2):\n"
+        "  - 1/29\n"
+        "  - 2/47\n"
+        "DIFF - PORTS UP AFTER UPGRADE (0):\n"
+        "  (none)\n",
         encoding="utf-8",
     )
     parsed = sr.parse_report(rep)
     assert parsed["vc_before"] == "2"
     assert parsed["vc_after"] == "2"
     assert parsed["poe_lost_count"] == 0
-    assert parsed["ports_down"] == []
+    assert parsed["ports_down"] == ["1/29", "2/47"]
+
+
+def test_parse_mac_entries_keeps_interface_for_uplink_filter():
+    mod = load_module("aos6_upgrade_mac", SCRIPTS / "aos6_upgrade.py")
+    sample = (
+        "   Vlan      Mac Address          Type       Protocol    Operation    Interface \n"
+        "  ------+-------------------+--------------+-----------+------------+-----------\n"
+        "    38    84:a9:3e:76:f6:eb        learned         800      bridging      1/2  \n"
+        "   770    44:56:65:00:42:58        learned         ---      bridging      0/1  \n"
+        "Total number of Valid MAC addresses above = 2\n"
+    )
+    cnt, rows = mod.parse_mac_entries(sample)
+    assert cnt == 2
+    assert rows == [
+        "VLAN | 38 | 84:a9:3e:76:f6:eb | learned | bridging | 1/2",
+        "VLAN | 770 | 44:56:65:00:42:58 | learned | bridging | 0/1",
+    ]
+    assert [r for r in rows if "| 0/" not in r] == [rows[0]]
+    assert [r for r in rows if "| 0/" in r] == [rows[1]]
+
+
+def test_ale_version_tuple_release_train_ordering():
+    mod = load_module("aos6_upgrade_ver", SCRIPTS / "aos6_upgrade.py")
+    assert mod.parse_version_tuple("6.7.1.54.R02") > mod.parse_version_tuple("6.7.1.69.R01")
+    assert mod.parse_version_tuple("6.7.2.221.R08") > mod.parse_version_tuple("6.7.1.54.R02")
+    assert mod.parse_version_tuple("6.6.3.259.R01") < mod.parse_version_tuple("6.7.1.54.R02")
+    assert mod.parse_version_tuple("8.10.105.R04") > mod.parse_version_tuple("8.10.115.R01")
+    assert mod.parse_version_tuple("8.11.114.R01") > mod.parse_version_tuple("8.10.105.R04")
+
+
+def test_parse_nac_entries_deduplicates_zero_padded_ports():
+    mod = load_module("aos6_upgrade_nac", SCRIPTS / "aos6_upgrade.py")
+    show_1x = " 02/09   7c:cb:e2:e0:eb:e2   Authenticated   Basic-UNP-Auth\n"
+    show_aaa = " 2/9     7c:cb:e2:e0:eb:e2   host/WORKSTATION01   230\n"
+    entries = mod.parse_nac_entries(show_1x, show_aaa)
+    assert len(entries) == 1
+    assert entries[0] == "2/9 | 7c:cb:e2:e0:eb:e2 | host/WORKSTATION01 | 230"

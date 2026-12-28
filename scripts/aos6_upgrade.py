@@ -113,8 +113,8 @@ def detect_platform_family(model: str) -> str:
         return "OS6350"
     return "UNKNOWN"
 
-# Matches both default "->" and custom AOS 6 prompts like "sw-access-01>"
-PROMPT_RE = re.compile(r"(?:->|[A-Za-z0-9._-]+>)\s*$")
+# Matches default "->", custom AOS 6 prompts like "sw-access-01>", or privileged "#"
+PROMPT_RE = re.compile(r"(?:->|[A-Za-z0-9._:/@-]+[>#])\s*$")
 
 
 # Calibrated real-world total upgrade durations (minutes) from 2026-12-27 logs
@@ -157,10 +157,35 @@ def log_transcript(transcript_path: Path | None, header: str, body: str = "") ->
 
 
 def parse_version_tuple(ver: str) -> tuple[int, ...]:
+    """Parse ALE AOS version into a semantically comparable tuple.
+
+    In ALE versioning the release train (R02, R04, R08) outranks the build
+    number, e.g. 6.7.1.54.R02 > 6.7.1.69.R01 and 8.10.105.R04 > 8.10.115.R01.
+    Returns (major, minor, maint, r_train, build).
+    """
     if not ver:
-        return (0,)
-    nums = [int(n) for n in re.findall(r"\d+", ver)]
-    return tuple(nums) if nums else (0,)
+        return (0, 0, 0, 0, 0)
+    s = ver.strip()
+    # 4-part AOS 6 format: 6.7.2.221.R08
+    m4 = re.search(r"(\d+)\.(\d+)\.(\d+)\.(\d+)\.R(\d+)", s, re.I)
+    if m4:
+        return (int(m4.group(1)), int(m4.group(2)), int(m4.group(3)), int(m4.group(5)), int(m4.group(4)))
+    # 3-part AOS 8 format: 8.10.105.R04
+    m3 = re.search(r"(\d+)\.(\d+)\.(\d+)\.R(\d+)", s, re.I)
+    if m3:
+        return (int(m3.group(1)), int(m3.group(2)), 0, int(m3.group(4)), int(m3.group(3)))
+    # Filename order: 8.10.R04.105 or 6.7.2.R08
+    mr = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?\.R(\d+)(?:\.(\d+))?", s, re.I)
+    if mr:
+        return (
+            int(mr.group(1)),
+            int(mr.group(2)),
+            int(mr.group(3) or 0),
+            int(mr.group(4)),
+            int(mr.group(5) or 0),
+        )
+    nums = [int(n) for n in re.findall(r"\d+", s)]
+    return tuple(nums) if nums else (0, 0, 0, 0, 0)
 
 
 def get_requirements(model: str) -> tuple[str, int]:
@@ -195,8 +220,20 @@ def connect_ssh(host: str, user: str, password: str, timeout: int = 20) -> param
 def open_shell(client: paramiko.SSHClient) -> paramiko.Channel:
     chan = client.invoke_shell(term="vt100", width=220, height=1000)
     chan.settimeout(10)
-    _drain_until_prompt(chan, timeout=20)
+    banner = _drain_until_prompt(chan, timeout=20)
+    # Dynamically learn the exact prompt string (handles prompts with spaces/special chars)
+    lines = [ln.strip() for ln in banner.replace("\r", "").splitlines() if ln.strip()]
+    if lines and (lines[-1].endswith(">") or lines[-1].endswith("#") or lines[-1].endswith("->")):
+        setattr(chan, "_learned_prompt_re", re.compile(re.escape(lines[-1]) + r"\s*$"))
     return chan
+
+
+def _matches_prompt(chan: paramiko.Channel, text: str) -> bool:
+    stripped = text.rstrip()
+    if PROMPT_RE.search(stripped):
+        return True
+    learned = getattr(chan, "_learned_prompt_re", None)
+    return bool(learned and learned.search(stripped))
 
 
 def _drain_until_prompt(chan: paramiko.Channel, timeout: int = 60, confirm_y: bool = False) -> str:
@@ -213,8 +250,10 @@ def _drain_until_prompt(chan: paramiko.Channel, timeout: int = 60, confirm_y: bo
             if confirm_y and not answered_confirm and re.search(r"\(Y/N\)|Are you sure|Confirm", buf[-120:], re.I):
                 chan.send("y\n")
                 answered_confirm = True
-            if PROMPT_RE.search(buf.rstrip()):
+            if _matches_prompt(chan, buf):
                 break
+        elif chan.closed or chan.exit_status_ready():
+            break
         else:
             time.sleep(0.15)
     return buf
@@ -238,7 +277,7 @@ def run_cmd(
     lines = raw.splitlines()
     if lines and cmd.strip() in lines[0]:
         lines = lines[1:]
-    if lines and PROMPT_RE.search(lines[-1].rstrip()):
+    if lines and _matches_prompt(chan, lines[-1]):
         lines = lines[:-1]
     out = "\n".join(lines).strip()
     elapsed = time.time() - t0
@@ -358,12 +397,21 @@ def parse_poe_powered_ports(poe_texts: list[str]) -> list[str]:
 
 
 def parse_mac_entries(show_mac: str) -> tuple[int, list[str]]:
+    """Parse AOS 6 `show mac-address-table` (6 columns: Vlan, Mac, Type, Protocol, Operation, Interface)."""
     m = re.search(r"Total number of Valid MAC addresses above\s*=\s*(\d+)", show_mac, re.I)
     rows: list[str] = []
     for line in show_mac.splitlines():
-        rm = re.match(r"^\s*(\d+)\s+([0-9a-fA-F:]{17})\s+(\S+)\s+(\S+)\s+(\S+)", line)
-        if rm:
-            rows.append(f"VLAN | {rm.group(1)} | {rm.group(2).lower()} | {rm.group(3)} | {rm.group(4)} | {rm.group(5)}")
+        rm6 = re.match(r"^\s*(\d+)\s+([0-9a-fA-F:]{17})\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", line)
+        if rm6:
+            rows.append(
+                f"VLAN | {rm6.group(1)} | {rm6.group(2).lower()} | {rm6.group(3)} | {rm6.group(5)} | {rm6.group(6)}"
+            )
+            continue
+        rm5 = re.match(r"^\s*(\d+)\s+([0-9a-fA-F:]{17})\s+(\S+)\s+(\S+)\s+(\S+)", line)
+        if rm5:
+            rows.append(
+                f"VLAN | {rm5.group(1)} | {rm5.group(2).lower()} | {rm5.group(3)} | {rm5.group(4)} | {rm5.group(5)}"
+            )
     cnt = int(m.group(1)) if m else len(rows)
     return cnt, rows
 
@@ -737,10 +785,10 @@ def main() -> int:
             pre_snap,
         )
 
-        # Optional auto-cleanup of old *.log/*.pmd/*.tar if /flash is low
+        # Optional auto-cleanup of old *.log/*.pmd/*.tar and leftover upgrade kits if /flash is low
         if args.auto_cleanup_flash and args.mode == "upgrade" and pf["free_flash_bytes"] and pf["free_flash_bytes"] < args.min_free_bytes:
-            log_progress(progress_log, display_name, 8, "Free flash low — cleaning old *.log, *.pmd, *.tar files")
-            for pattern in ("/flash/*.log", "/flash/*.pmd", "/flash/*.tar"):
+            log_progress(progress_log, display_name, 8, "Free flash low — cleaning old *.log, *.pmd, *.tar, and stale upgrade kits")
+            for pattern in ("/flash/*.log", "/flash/*.pmd", "/flash/*.tar", "/flash/*.upgrade_kit", "/flash/*.bs", "/flash/*.bin"):
                 try:
                     run_cmd(chan, f"rm {pattern}", timeout=20, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=8)
                 except Exception:
@@ -950,7 +998,22 @@ def main() -> int:
             pre_cnt = pf["slot_count"]
             joined_cnt = 0
             for _attempt in range(18):
-                post_ni_check = run_cmd(chan, "show ni", timeout=45, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=62)
+                try:
+                    if chan.closed:
+                        raise OSError("SSH channel closed")
+                    post_ni_check = run_cmd(chan, "show ni", timeout=45, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=62)
+                    if not post_ni_check.strip():
+                        raise OSError("Empty show ni response")
+                except Exception as exc:
+                    log_progress(progress_log, display_name, 62, f"Stack check SSH hiccup ({exc}) — reconnecting")
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    time.sleep(10)
+                    client = connect_ssh(args.host, args.user, password)
+                    chan = open_shell(client)
+                    continue
                 joined_cnt = len(parse_ni_slots(post_ni_check))
                 log_progress(progress_log, display_name, 62, f"Stack check: {joined_cnt}/{pre_cnt} slots online")
                 if joined_cnt >= pre_cnt:
@@ -981,8 +1044,26 @@ def main() -> int:
                 raise RuntimeError(f"Post-reboot microcode check failed for {img}:\n{post_micro}")
         log_progress(progress_log, display_name, 75, f"Reboot 1 complete; verified running {args.target_version} via show system + show microcode", eta_total_min=eta_total)
 
-        out_cert = run_cmd(chan, certify_cmd, timeout=240, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=75)
-        check_cmd_error(certify_cmd, out_cert)
+        out_cert = ""
+        for _cert_try in range(1, 3):
+            out_cert = run_cmd(chan, certify_cmd, timeout=240, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=75)
+            if re.search(r"(?i)CVM response to CSM CERTIFY|Long term command in progress", out_cert) and _cert_try == 1:
+                log_progress(progress_log, display_name, 75, "Certify/CVM busy — waiting 20s and retrying once")
+                time.sleep(20)
+                continue
+            break
+        try:
+            check_cmd_error(certify_cmd, out_cert)
+        except RuntimeError as cert_exc:
+            if pf["is_stack"]:
+                try:
+                    topo_diag = run_cmd(chan, "show stack topology", timeout=30, log_path=progress_log, transcript_path=transcript_log, host=display_name, pct=75)
+                    raise RuntimeError(f"{cert_exc}\nStack topology:\n{topo_diag.strip()[:500]}") from cert_exc
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+            raise
         time.sleep(15)
         post_dir = ""
         for _cd_try in range(1, 4):
